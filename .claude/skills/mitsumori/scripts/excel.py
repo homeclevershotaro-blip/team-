@@ -37,12 +37,13 @@ def box(ws, rng, fill=None):
 def build_xlsx(data, company, sections, out, blank=False):
     wb = Workbook()
     ws = wb.active
-    ws.title = "御見積書"
+    inv = data.get("doc") == "invoice"
+    ws.title = "御請求書" if inv else "御見積書"
     for col, w in zip("ABCDEF", [12, 30, 7, 7, 13, 26]):
         ws.column_dimensions[col].width = w
 
     ws.merge_cells("A1:F1")
-    put(ws, "A1", data.get("title", "御 見 積 書"), 16, True, "center")
+    put(ws, "A1", data.get("title", "御 請 求 書" if inv else "御 見 積 書"), 16, True, "center")
     for c in ws[1]:
         c.border = Border(bottom=Side(style="medium"))
     ws.row_dimensions[1].height = 30
@@ -53,11 +54,17 @@ def build_xlsx(data, company, sections, out, blank=False):
         c.border = Border(bottom=THIN)
     put(ws, "F3", data["date"], 9, align="right")
     ws.merge_cells("A4:F4")
-    put(ws, "A4", data.get("intro", company["default_intro"]))
+    put(ws, "A4", data.get("intro", company["invoice_intro"] if inv else company["default_intro"]))
 
     # 工事情報 (左) と会社情報 (右)
-    info = [("工事名称", data["project"]), ("工事場所", data["place"]), ("工期", data["period"]),
-            ("お支払い条件", data["payment"]), ("有効期限", data.get("valid", company["default_valid"]))]
+    if inv:
+        info = [("工事名称", data["project"]), ("工事場所", data["place"]), ("施工日", data["period"]),
+                ("お支払い条件", data["payment"])]
+        if data.get("valid"):
+            info.append(("お支払期限", data["valid"]))
+    else:
+        info = [("工事名称", data["project"]), ("工事場所", data["place"]), ("工期", data["period"]),
+                ("お支払い条件", data["payment"]), ("有効期限", data.get("valid", company["default_valid"]))]
     for i, (k, v) in enumerate(info):
         r = 8 + i
         ws.merge_cells(f"B{r}:D{r}")
@@ -128,7 +135,7 @@ def build_xlsx(data, company, sections, out, blank=False):
 
     # 御見積金額 (合計と連動)
     ws.merge_cells("B6:C6")
-    put(ws, "A6", "御見積金額", 9, True, "center", GRAY)
+    put(ws, "A6", "御請求金額" if inv else "御見積金額", 9, True, "center", GRAY)
     put(ws, "B6", f"={total_ref}", 16, True, fmt='"￥"#,##0"－";;"￥"')
     put(ws, "D6", "（消費税込）", 8)
     box(ws, "A6:D6")
@@ -141,6 +148,14 @@ def build_xlsx(data, company, sections, out, blank=False):
         put(ws, f"A{r}", "※ " + n, 9, wrap=True)
         ws.row_dimensions[r].height = 26 if len(n) > 45 else 16
         r += 1
+    if inv:   # 振込先
+        r += 1
+        ws.merge_cells(f"A{r}:F{r}")
+        put(ws, f"A{r}", company["bank_title"], 10, True)
+        for ln in company["bank_lines"]:
+            r += 1
+            ws.merge_cells(f"A{r}:F{r}")
+            put(ws, f"A{r}", ln, 10)
 
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.page_setup.orientation = "portrait"

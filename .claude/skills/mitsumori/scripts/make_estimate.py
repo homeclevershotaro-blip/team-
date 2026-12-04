@@ -139,8 +139,12 @@ def draw_row(p, y, name, qty, unit, amount, note, section=False):
     return y - h
 
 
+def is_invoice(data):
+    return data.get("doc") == "invoice"
+
+
 def draw_page_head(p, data, first=True):
-    p.text(W / 2, H - 60, data.get("title", "御 見 積 書"), 16, bold=True, align="c")
+    p.text(W / 2, H - 60, data.get("title", "御 請 求 書" if is_invoice(data) else "御 見 積 書"), 16, bold=True, align="c")
     p.line(L, H - 70, R, H - 70, 1.6)
     if not first:
         return H - 90
@@ -148,29 +152,35 @@ def draw_page_head(p, data, first=True):
     p.text(L + 2, H - 100, cust, 12)
     p.line(L, H - 107, 270, H - 107, 0.6)
     p.text(R, H - 94, data["date"], 8.5, align="r")
-    p.text(L, H - 124, data.get("intro", COMPANY["default_intro"]), 8.5)
+    p.text(L, H - 124, data.get("intro", COMPANY["invoice_intro"] if is_invoice(data) else COMPANY["default_intro"]), 8.5)
     return H - 135
 
 
 def build(data, out):
     sections, subtotal, tax, discount, total = compute(data)
     c = canvas.Canvas(out, pagesize=A4)
-    c.setTitle(f'御見積書 {data["customer"]}様')
+    c.setTitle(f'{"御請求書" if is_invoice(data) else "御見積書"} {data["customer"]}様')
     p = Page(c)
     y = draw_page_head(p, data)
 
     # 御見積金額
     p.rect(L + 1, y - 38, 322, 33, stroke=True, lw=1.6)
     p.rect(L + 1, y - 38, 62, 33, fill=GRAY, lw=0.6)
-    p.text(L + 32, y - 25, "御見積金額", 8.5, bold=True, align="c")
+    p.text(L + 32, y - 25, "御請求金額" if is_invoice(data) else "御見積金額", 8.5, bold=True, align="c")
     p.line(L + 66, y - 12, L + 66, y - 32, 1.4)
     p.text(L + 76, y - 28, f"￥{yen(total)}" + ("" if BLANK else "－"), 17, bold=True)
     p.text(L + 260, y - 27, "（消費税込）", 7.5)
 
     # 工事情報
     y -= 52
-    info = [("工事名称", data["project"]), ("工事場所", data["place"]), ("工期", data["period"]),
-            ("お支払い条件", data["payment"]), ("有効期限", data.get("valid", COMPANY["default_valid"]))]
+    if is_invoice(data):   # 請求書：期限は案件ごとに変わるため、指定があるときだけ「お支払期限」を出す
+        info = [("工事名称", data["project"]), ("工事場所", data["place"]), ("施工日", data["period"]),
+                ("お支払い条件", data["payment"])]
+        if data.get("valid"):
+            info.append(("お支払期限", data["valid"]))
+    else:
+        info = [("工事名称", data["project"]), ("工事場所", data["place"]), ("工期", data["period"]),
+                ("お支払い条件", data["payment"]), ("有効期限", data.get("valid", COMPANY["default_valid"]))]
     top, rows = y, []
     for k, v in info:
         ls = wrap(v, 178, 8)
@@ -245,6 +255,13 @@ def build(data, out):
             pass
             p.text(L + (0 if i == 0 else 8), y, ln, 8)
             y -= 11
+    if is_invoice(data):   # 振込先
+        y -= 10
+        y = ensure(y, 60)
+        p.text(L, y, COMPANY["bank_title"], 9, bold=True)
+        for ln in COMPANY["bank_lines"]:
+            y -= 14
+            p.text(L + 6, y, ln, 9)
     c.showPage()
     c.save()
     return total
