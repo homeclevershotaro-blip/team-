@@ -18,6 +18,38 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 COMPANY = json.load(open(os.path.join(HERE, "..", "assets", "company.json"), encoding="utf-8"))
 
 FONT = "IPAG"
+FONT_BOLD = None        # 本物の太字があるときだけ入る (なければ重ね打ち)
+FONT_LABEL = ""
+
+
+def _load_yugothic():
+    """Windowsに入っている游ゴシック(標準・太字)を登録する。無ければ False。
+    フォントはPCのものを読むだけで、Skillには同梱しない (使用条件のため)。"""
+    d = os.path.join(os.environ.get("WINDIR", "C:/Windows"), "Fonts")
+    picked = []
+    for reg, fname, ps in (("YuGothic", "YuGothR.ttc", "YuGothic-Regular"),
+                           ("YuGothic-Bold", "YuGothB.ttc", "YuGothic-Bold")):
+        path = os.path.join(d, fname)
+        if not os.path.exists(path):
+            return False
+        for i in range(4):      # ttc には Yu Gothic UI も入っているので名前で選ぶ
+            try:
+                f = TTFont(reg, path, subfontIndex=i)
+            except Exception:
+                break
+            name = f.face.name
+            if (name.decode("latin-1") if isinstance(name, bytes) else name) == ps:
+                picked.append(f)
+                break
+        else:
+            return False
+    if len(picked) != 2:
+        return False
+    for f in picked:
+        pdfmetrics.registerFont(f)
+    return True
+
+
 # 同梱フォントがなければ (ファイルを1つずつ追加した場合など) システムの日本語フォントを探す
 _FONTS = [os.path.join(HERE, "..", "assets", "ipag.ttf"),
           "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
@@ -27,11 +59,15 @@ _FONTS = [os.path.join(HERE, "..", "assets", "ipag.ttf"),
           "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
           "/Library/Fonts/Arial Unicode.ttf"]
 _font = next((f for f in _FONTS if os.path.exists(f)), None)
-if _font:
+if _load_yugothic():
+    FONT, FONT_BOLD, FONT_LABEL = "YuGothic", "YuGothic-Bold", "游ゴシック"
+elif _font:
+    FONT_LABEL = os.path.basename(_font) + "（游ゴシックではありません）"
     pdfmetrics.registerFont(TTFont(FONT, _font))
 else:   # 最後の手段: reportlab 内蔵の日本語CIDフォント
     from reportlab.pdfbase.cidfonts import UnicodeCIDFont
     FONT = "HeiseiKakuGo-W5"
+    FONT_LABEL = FONT + "（游ゴシックではありません）"
     pdfmetrics.registerFont(UnicodeCIDFont(FONT))
 
 W, H = A4
@@ -87,8 +123,8 @@ class Page:
 
     def text(self, x, y, s, size=9, bold=False, align="l"):
         c = self.c
-        c.setFont(FONT, size)
-        if bold:   # IPAGothicに太字がないので重ね打ちで代用
+        c.setFont(FONT_BOLD if bold and FONT_BOLD else FONT, size)
+        if bold and not FONT_BOLD:   # 太字フォントがないときは重ね打ちで代用
             for dx in (0, 0.35):
                 self._draw(x + dx, y, s, align)
         else:
@@ -253,6 +289,7 @@ def build(data, out):
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         sys.exit("usage: make_estimate.py input.json output.pdf")
+    sys.stdout.reconfigure(errors="replace")   # Windowsの画面で出せない文字があっても止めない
     d = json.load(open(sys.argv[1], encoding="utf-8"))
     BLANK = bool(d.get("blank"))
     t = build(d, sys.argv[2])
@@ -260,3 +297,4 @@ if __name__ == "__main__":
     xlsx = os.path.splitext(sys.argv[2])[0] + ".xlsx"
     build_xlsx(d, COMPANY, compute(d)[0], xlsx, blank=BLANK)
     print(f"OK: {sys.argv[2]} / {xlsx}  合計(税込) ¥{t:,}")
+    print(f"PDFのフォント: {FONT_LABEL}")
