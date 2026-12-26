@@ -1,262 +1,370 @@
 #!/usr/bin/env python3
-"""株式会社ホームクレバー 御見積書PDF生成 (川嶋淳子様邸の書式)
+"""株式会社ホームクレバー 御見積書の生成（1枚目＝工事の内訳、2枚目から＝明細 の書式）
 
 使い方: python3 make_estimate.py 入力.json 出力.pdf
-  → 出力.pdf と同じ名前の .xlsx（Excel版）も作る。
-入力JSONの書式は assets/sample_kawashima.json を参照。
+  → 出力.pdf のほかに、同じ名前の .html（EdgeでPDFにする用）と .xlsx も作る。
+PDFは Edge / Chrome の印刷機能で作る。WindowsのPCなら、入っている游ゴシックがそのまま使われる。
+游ゴシックが無い環境では「出力_確認用.pdf」という名前にして、お客様用と間違えないようにする。
+入力JSONの書式は assets/sample_mihon.json を参照。標準ライブラリだけで動く（Excelだけ openpyxl が要る）。
 """
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from html import escape
+from pathlib import Path
 
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.pdfgen import canvas
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-COMPANY = json.load(open(os.path.join(HERE, "..", "assets", "company.json"), encoding="utf-8"))
-
-FONT = "IPAG"
-# 同梱フォントがなければ (ファイルを1つずつ追加した場合など) システムの日本語フォントを探す
-_FONTS = [os.path.join(HERE, "..", "assets", "ipag.ttf"),
-          "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
-          "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
-          "/usr/share/fonts/truetype/takao-gothic/TakaoGothic.ttf",
-          "C:/Windows/Fonts/msgothic.ttc",
-          "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-          "/Library/Fonts/Arial Unicode.ttf"]
-_font = next((f for f in _FONTS if os.path.exists(f)), None)
-if _font:
-    pdfmetrics.registerFont(TTFont(FONT, _font))
-else:   # 最後の手段: reportlab 内蔵の日本語CIDフォント
-    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-    FONT = "HeiseiKakuGo-W5"
-    pdfmetrics.registerFont(UnicodeCIDFont(FONT))
-
-W, H = A4
-L, R = 42, 553          # 表の左右端
-GRAY = (0.9, 0.9, 0.9)
-LIGHT = (0.95, 0.95, 0.95)
-COLS = [L, 258, 300, 342, 412, R]   # 名称 | 数量 | 単位 | 金額 | 備考
-ROW = 17.5
+HERE = Path(__file__).resolve().parent
+ASSETS = HERE.parent / "assets"
 
 
-BLANK = False   # 雛形モード: 金額欄を空欄で出す
+# ---------- 計算 ----------
+
+def yen_round(v):
+    """円未満は四捨五入（25.05×6,250＝156,562.5 → 156,563）"""
+    return int(Decimal(v).quantize(Decimal(1), ROUND_HALF_UP))
 
 
-def yen(n):
-    return "" if BLANK else f"{n:,}"
-
-
-def wrap(text, width, size):
-    lines, cur = [], ""
-    for ch in text:
-        if pdfmetrics.stringWidth(cur + ch, FONT, size) > width:
-            lines.append(cur)
-            cur = ch
-        else:
-            cur += ch
-    if cur:
-        lines.append(cur)
-    return lines or [""]
-
-
-def compute(data):
-    sections, total = [], 0
+def compute(data, company):
+    """金額をすべて計算する。数量×単価と金額が合わない行があれば止める。"""
+    blank = bool(data.get("blank"))
+    sections, subtotal = [], 0
     for s in data["sections"]:
         items = []
         for it in s["items"]:
-            amt = it.get("amount")
+            qty, price, amt = it.get("qty"), it.get("unit_price"), it.get("amount")
+            if blank:
+                items.append({**it, "unit_price": None, "amount": None})
+                continue
+            if price is not None and qty not in (None, ""):
+                calc = yen_round(Decimal(str(qty)) * Decimal(str(price)))
+                if amt is not None and amt != calc:
+                    sys.exit(f'金額が合いません: {it["name"]}  数量{qty}×単価{price:,}＝{calc:,} ／ 金額{amt:,}')
+                amt = calc
             if amt is None:
-                amt = 0 if BLANK else round(it["qty"] * it["unit_price"])
-            items.append({**it, "amount": amt})
-        sub = sum(i["amount"] for i in items)
-        sections.append({"name": s["name"], "items": items, "subtotal": sub})
-        total += sub
-    tax = total * COMPANY["tax_rate_percent"] // 100          # 端数切り捨て
-    gross = total + tax
-    unit = data.get("round_unit", COMPANY["round_unit"])      # 税込合計を切り捨てる単位
-    discount = gross % unit if unit else 0
-    return sections, total, tax, discount, gross - discount
+                sys.exit(f'金額がありません: {it["name"]}（amount か qty と unit_price を入れる）')
+            if price is None and qty not in (None, "", 0):      # 割り切れるときだけ単価を出す
+                p = Decimal(amt) / Decimal(str(qty))
+                price = int(p) if p == int(p) else None
+            items.append({**it, "unit_price": price, "amount": amt})
+        sub = None if blank else sum(i["amount"] for i in items)
+        sections.append({**s, "items": items, "subtotal": sub})
+        subtotal += sub or 0
+    discount = 0 if blank else int(data.get("discount", 0))          # 出精値引き（税抜・正の数で書く）
+    net = subtotal - discount
+    rate = company["tax_rate_percent"]
+    tax = int((Decimal(net) * rate / 100).quantize(Decimal(1), ROUND_DOWN))   # 端数切り捨て
+    return {"sections": sections, "subtotal": subtotal, "discount": discount, "net": net,
+            "tax": tax, "total": net + tax, "rate": rate, "blank": blank}
 
 
-class Page:
-    def __init__(self, c):
-        self.c = c
+# ---------- HTML ----------
 
-    def text(self, x, y, s, size=9, bold=False, align="l"):
-        c = self.c
-        c.setFont(FONT, size)
-        if bold:   # IPAGothicに太字がないので重ね打ちで代用
-            for dx in (0, 0.35):
-                self._draw(x + dx, y, s, align)
-        else:
-            self._draw(x, y, s, align)
-
-    def _draw(self, x, y, s, align):
-        {"l": self.c.drawString, "r": self.c.drawRightString, "c": self.c.drawCentredString}[align](x, y, s)
-
-    def rect(self, x, y, w, h, fill=None, stroke=True, lw=0.6):
-        c = self.c
-        c.setLineWidth(lw)
-        if fill:
-            c.setFillColorRGB(*fill)
-        c.rect(x, y, w, h, stroke=1 if stroke else 0, fill=1 if fill else 0)
-        c.setFillColorRGB(0, 0, 0)
-
-    def line(self, x1, y1, x2, y2, lw=0.6):
-        self.c.setLineWidth(lw)
-        self.c.line(x1, y1, x2, y2)
+def t(s):
+    """文字の出力。**太字** だけ使える。改行はそのまま改行。"""
+    s = escape(str(s if s is not None else ""))
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s).replace("\n", "<br>")
 
 
-def table_header(p, y):
-    p.rect(L, y - ROW, R - L, ROW, fill=GRAY)
-    for x in COLS[1:-1]:
-        p.line(x, y, x, y - ROW)
-    for i, (label, a) in enumerate(zip(["名称・内訳", "数量", "単位", "金額（税抜）", "備考"], "ccccc")):
-        p.text((COLS[i] + COLS[i + 1]) / 2, y - 12, label, 8.5, align="c")
-    return y - ROW
+def money(n):
+    return "" if n is None else (f"－{-n:,}" if n < 0 else f"{n:,}")
 
 
-def draw_row(p, y, name, qty, unit, amount, note, section=False):
-    nl = wrap(name, COLS[1] - COLS[0] - 14, 8.5) if not section else [name]
-    kl = wrap(note, COLS[5] - COLS[4] - 8, 7.5) if note else [""]
-    h = max(ROW, 6 + 10.5 * max(len(nl), len(kl)))
-    p.rect(L, y - h, R - L, h, fill=LIGHT if section else None)
-    for x in COLS[1:-1]:
-        p.line(x, y, x, y - h)
-    ty = y - 12
-    for k, ln in enumerate(nl):
-        p.text(COLS[0] + (6 if section else 14), ty - 10.5 * k, ln, 8.5, bold=section)
-    if qty != "":
-        p.text((COLS[1] + COLS[2]) / 2, ty, str(qty), 8.5, align="c")
-        p.text((COLS[2] + COLS[3]) / 2, ty, unit, 8.5, align="c")
-    if amount != "":
-        p.text(COLS[4] - 6, ty, yen(amount), 8.5, bold=section, align="r")
-    for k, ln in enumerate(kl):
-        p.text(COLS[4] + 4, ty - 10.5 * k, ln, 7.5)
-    return y - h
+def table(cls, widths, head, rows):
+    cols = "".join(f'<col style="width:{w}pt">' for w in widths)
+    ths = "".join(f"<th>{t(h)}</th>" for h in head)
+    return (f'<table class="{cls}"><colgroup>{cols}</colgroup><thead><tr>{ths}</tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>')
 
 
-def draw_page_head(p, data, first=True):
-    p.text(W / 2, H - 60, data.get("title", "御 見 積 書"), 16, bold=True, align="c")
-    p.line(L, H - 70, R, H - 70, 1.6)
-    if not first:
-        return H - 90
-    cust = f'{data["customer"]} {data.get("honorific", "様")}'
-    p.text(L + 2, H - 100, cust, 12)
-    p.line(L, H - 107, 270, H - 107, 0.6)
-    p.text(R, H - 94, data["date"], 8.5, align="r")
-    p.text(L, H - 124, data.get("intro", COMPANY["default_intro"]), 8.5)
-    return H - 135
+def bullets(xs):
+    return "<ul>" + "".join(f"<li>{t(x)}</li>" for x in xs) + "</ul>"
 
 
-def build(data, out):
-    sections, subtotal, tax, discount, total = compute(data)
-    c = canvas.Canvas(out, pagesize=A4)
-    c.setTitle(f'御見積書 {data["customer"]}様')
-    p = Page(c)
-    y = draw_page_head(p, data)
+CSS = """
+@font-face{font-family:YG;font-weight:400;src:local("YuGothic-Regular"),local("Yu Gothic Regular")}
+@font-face{font-family:YG;font-weight:700;src:local("YuGothic-Bold"),local("Yu Gothic Bold")}
+@page{size:210mm 297mm;margin:0}
+*{box-sizing:border-box;margin:0;padding:0}
+html{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+body{font-family:YG,"Yu Gothic",YuGothic,FB,IPAGothic,sans-serif;font-size:10.5pt;line-height:calc(15.4pt*var(--k,1));color:#000;line-break:strict;overflow-wrap:anywhere}
+.pg{position:relative;width:210mm;height:296.9mm;overflow:hidden;background:#fff;break-after:page}
+.pg:last-child{break-after:auto}
+.in{position:absolute;left:39.7pt;top:29pt;width:515.6pt;height:776pt}
+.ft{position:absolute;left:39.7pt;width:515.6pt;top:807.5pt;border-top:.75pt solid #999;padding-top:3pt;font-size:9pt;line-height:13.5pt;display:flex;justify-content:space-between}
+.top{display:flex;justify-content:space-between;border-bottom:1.5pt solid #000;padding-bottom:4pt;font-size:9.5pt;line-height:13.5pt}
+.top .l{max-width:270pt}.top .l div{padding-left:47.5pt;text-indent:-47.5pt}
+.top .r{text-align:right;white-space:nowrap}.top .r b{font-size:11pt}
+h1{font-size:18pt;line-height:27pt;text-align:center;margin:11pt 0 6pt;white-space:pre}
+.to{display:inline-block;min-width:138.5pt;font-size:15pt;line-height:23pt;font-weight:700;border-bottom:.75pt solid #000;padding-bottom:3pt;white-space:pre}
+.intro{font-size:11pt;line-height:17pt;margin:5pt 0 6pt}
+.amt{display:flex;align-items:center;border:1.5pt solid #000;padding:8pt 12pt 8pt;min-height:57pt}
+.amt .k{font-size:12pt;font-weight:700;width:125pt}.amt .v{font-size:20pt;line-height:28pt;font-weight:700;min-width:104pt;margin-right:17pt;white-space:nowrap}
+.amt .s{font-size:10pt;line-height:15.5pt}
+.pn{font-size:9.5pt;line-height:14.25pt;margin-top:3pt}
+h2{font-size:12pt;line-height:18pt;border-left:3pt solid #000;padding-left:5.6pt;margin:11pt 0 3.7pt}
+.in>:first-child,.in>.x:first-child>h2{margin-top:0}
+table{border-collapse:collapse;table-layout:fixed;width:515.6pt}
+th,td{border:.75pt solid #000;padding:1.5pt 5.3pt;text-align:left;vertical-align:middle;font-weight:400;height:calc(19.2pt*var(--k,1))}
+th{background:#e8e8e8;font-weight:700;text-align:center;padding:1.5pt 2pt}
+.c{text-align:center;padding-left:2pt;padding-right:2pt}.n{text-align:right;white-space:nowrap}
+tr.b td{font-weight:700}tr.sec td{background:#f0f0f0;font-weight:700}
+.dt td.i{padding-left:11.6pt}
+small{font-size:9.5pt}small.d{display:block}
+ul{list-style:none}li{position:relative;padding-left:14.2pt;margin-bottom:1.4pt}
+li::before{content:"";position:absolute;left:2.5pt;top:6.4pt;width:3.6pt;height:3.6pt;border-radius:50%;background:#000}
+.box{border:.75pt solid #000;padding:4pt 9pt;margin-top:8pt}
+.x p{margin-bottom:3.7pt}.x ul{margin-top:2pt}
+#src{display:none}
+#bar{font:14px/1.7 sans-serif;padding:12px 18px;background:#fff7d6;border-bottom:2px solid #e0b400}
+#bar.ng{background:#ffe1e1;border-color:#c00}
+@media screen{body{background:#888}.pg{margin:12px auto}}
+@media print{#bar{display:none}}
+"""
 
-    # 御見積金額
-    p.rect(L + 1, y - 38, 322, 33, stroke=True, lw=1.6)
-    p.rect(L + 1, y - 38, 62, 33, fill=GRAY, lw=0.6)
-    p.text(L + 32, y - 25, "御見積金額", 8.5, bold=True, align="c")
-    p.line(L + 66, y - 12, L + 66, y - 32, 1.4)
-    p.text(L + 76, y - 28, f"￥{yen(total)}" + ("" if BLANK else "－"), 17, bold=True)
-    p.text(L + 260, y - 27, "（消費税込）", 7.5)
+# ページ分け: #src の中身を順にA4の紙へ流し込む。表は行ごとに分け、続きのページにも見出しを付ける。
+JS = """
+(async()=>{
+const bar=document.getElementById('bar');let ok=true;
+for(const f of document.fonts){if(!f.family.includes('YG'))continue;try{await f.load()}catch(e){ok=false}}
+await document.fonts.ready;
+const out=document.getElementById('out'),src=document.getElementById('src'),D=document.body.dataset;let cur;
+const page=()=>{const p=document.createElement('section');p.className='pg';p.innerHTML='<div class="in"></div>';out.append(p);cur=p.firstChild};
+const H=()=>cur.getBoundingClientRect().height;
+const used=()=>{const l=cur.lastElementChild;return l?l.getBoundingClientRect().bottom-cur.getBoundingClientRect().top:0};
+const over=()=>used()>H()+.5;
+const put=(...e)=>{const n=e.map(x=>x.cloneNode(true));cur.append(...n);
+  if(over()&&cur.children.length>n.length){n.forEach(x=>x.remove());page();cur.append(...n)}};
+const split=(h,tb,cont)=>{ // h:見出し tb:表 cont:続きの見出し
+  const rows=[...tb.tBodies[0].rows];let body;
+  const start=x=>{const a=[];if(x){a.push(x.cloneNode(true))}const k=tb.cloneNode(true);k.tBodies[0].replaceChildren();a.push(k);cur.append(...a);body=k.tBodies[0];return a};
+  const next=()=>{page();let x=h&&h.cloneNode(true);if(x)x.textContent=cont;start(x)};
+  // まとまり: 工事ごと（見出し行＋明細）。見出し行がない表は1行ずつ。最後の合計行は前の行と離さない
+  const g=[];for(const r of rows){if(r.classList.contains('sec')||!g.length||!g[g.length-1][0].classList.contains('sec')&&!r.classList.contains('keep'))g.push([r]);else g[g.length-1].push(r)}
+  const first=start(h);
+  const tryAdd=rs=>{const n=rs.map(r=>r.cloneNode(true));body.append(...n);if(over()){n.forEach(x=>x.remove());return false}return true};
+  g.forEach((rs,i)=>{
+    if(tryAdd(rs))return;
+    const fill=used()/H();
+    if(!body.rows.length){ if(cur.children.length>first.length){first.forEach(x=>x.remove());next();if(tryAdd(rs))return} }
+    else if(fill>.7){next();if(tryAdd(rs))return}
+    // 1つの工事が1ページに入りきらない（または空きが大きい）ときは行で分ける。工事名だけがページの下に残らないようにする
+    let k=0;while(k<rs.length){let u=k===0&&rs.length>1?2:1;if(rs[k+u]&&rs[k+u].classList.contains('keep'))u++;
+      const part=rs.slice(k,k+u);
+      if(!tryAdd(part)){if(!body.rows.length){body.append(...part.map(r=>r.cloneNode(true)))}else{next();if(!tryAdd(part))body.append(...part.map(r=>r.cloneNode(true)))}}
+      k+=u}
+  })};
+// 少しだけはみ出してページが増えるときは、行の高さを最大6%まで詰めて収める
+const layout=k=>{out.style.setProperty('--k',k);out.replaceChildren();page();
+for(const e of [...src.children]){
+  if(e.dataset.newpage!==undefined&&cur.children.length)page();
+  if(e.classList.contains('split'))split(e.querySelector('h2'),e.querySelector('table'),e.dataset.cont);
+  else put(...(e.classList.contains('grp')?e.children:[e]));
+}return out.children.length};
+const n0=layout(1);let best=1,min=n0;
+for(const k of [.98,.96,.94]){const n=layout(k);if(n<min){min=n;best=k}}
+layout(best);src.remove();
+const ps=[...out.children];
+ps.forEach((p,i)=>{const f=document.createElement('div');f.className='ft';const a=document.createElement('span'),b=document.createElement('span');
+  a.textContent=i?D.ft2:D.ft1;b.textContent=(i+1)+'／'+ps.length;f.append(a,b);p.append(f)});
+document.body.dataset.ready='1';
+if(ok)bar.textContent='游ゴシックで表示しています。Ctrl＋P →「PDFとして保存」で保存してください。（この帯はPDFに出ません）';
+else{bar.className='ng';bar.textContent='このパソコンでは游ゴシックを確認できませんでした。このままPDFにすると、別のフォントになるおそれがあります。'}
+})();
+"""
 
-    # 工事情報
-    y -= 52
-    info = [("工事名称", data["project"]), ("工事場所", data["place"]), ("工期", data["period"]),
-            ("お支払い条件", data["payment"]), ("有効期限", data.get("valid", COMPANY["default_valid"]))]
-    top, rows = y, []
-    for k, v in info:
-        ls = wrap(v, 178, 8)
-        rows.append((k, ls, max(17, 6 + 10 * len(ls))))
-    total_h = sum(r[2] for r in rows)
-    p.rect(L, top - total_h, 275, total_h)
-    yy = top
-    for k, ls, h in rows:
-        p.rect(L, yy - h, 78, h, fill=GRAY)
-        p.line(L, yy - h, L + 275, yy - h)
-        p.text(L + 4, yy - 12, k, 8, bold=True)
-        for i, ln in enumerate(ls):
-            p.text(L + 82, yy - 12 - 10 * i, ln, 8)
-        yy -= h
 
-    # 会社情報
-    cx = 320
-    p.text(cx, top - 8, COMPANY["name"], 10.5, bold=True)
-    p.text(cx, top - 24, f'{COMPANY["rep_title"]}　{COMPANY["rep_name"]}', 8.5)
-    cy = top - 38
-    for ln in COMPANY["address_lines"]:
-        p.text(cx, cy, ln, 7); cy -= 10.5
-    c.setDash(2, 2)
-    p.rect(504, top - 40, 49, 38, lw=0.5)
-    c.setDash()
-    p.text(528, top - 24, "印", 7, align="c")
-    c.setFillColorRGB(0, 0, 0)
-    for ln in COMPANY["license_lines"]:
-        p.text(cx, cy, ln, 7); cy -= 10.5
-    staff = data.get("staff", COMPANY["default_staff"])
-    p.text(cx, cy - 2, f"担当：{staff}", 8)
+def render(data, company, r, fallback_font=None):
+    blank = r["blank"]
+    cust = f'{data["customer"]}　{data.get("honorific", "様")}'
+    project = data.get("project", "")
+    out = []
 
-    # 明細表
-    y = min(top - total_h, cy) - 16
-    y = table_header(p, y)
-    bottom = 50
+    # --- 1枚目 ---
+    left = [("発行日", data["date"]), ("工事名称", project), ("工事場所", data.get("place", "")),
+            ("有効期限", data.get("valid", company["default_valid"]))]
+    pad = {"発行日": "発行日　"}
+    right = [f'<b>{t(company["name"])}</b>', f'{t(company["rep_title"])}　{t(company["rep_name"])}']
+    right += [t(x) for x in company["header_lines"]]
+    out.append('<div class="top"><div class="l">'
+               + "".join(f"<div>{pad.get(k, k)}　{t(v)}</div>" for k, v in left)
+               + '</div><div class="r">' + "".join(f"<div>{x}</div>" for x in right) + "</div></div>")
+    out.append(f'<h1>{t(data.get("title", "御 見 積 書"))}</h1>')
+    out.append(f'<div><span class="to">{t(cust)}</span></div>')
+    out.append(f'<p class="intro">{t(data.get("intro", company["default_intro"]))}</p>')
+    y = (lambda n: "" if blank else f"{n:,}")
+    out.append(f'<div class="amt"><span class="k">御見積金額（税込）</span><span class="v">¥{y(r["total"])}</span>'
+               f'<span class="s">税抜 {y(r["net"])}{"　　　　　　　" if blank else ""}円<br>'
+               f'消費税 {y(r["tax"])}{"　　　　　　" if blank else ""}円</span></div>')
+    pn = data.get("price_note", [])
+    for x in ([pn] if isinstance(pn, str) else pn):
+        out.append(f'<p class="pn">※{t(x)}</p>')
 
-    def ensure(y, need):
-        if y - need < bottom:
-            c.showPage()
-            y = draw_page_head(p, data, first=False)
-            y = table_header(p, y)
-        return y
+    rows = [f'<tr><td class="c">{i}</td><td>{t(s.get("summary") or s["name"])}</td><td class="n">{money(s["subtotal"])}</td></tr>'
+            for i, s in enumerate(r["sections"], 1)]
 
-    for s in sections:
-        y = ensure(y, ROW * 2)
-        y = draw_row(p, y, f'{s["name"]}', "", "", s["subtotal"], "", section=True)
+    def tot(label, v, bold):
+        return f'<tr class="keep{" b" if bold else ""}"><td class="n" colspan="2">{label}</td><td class="n">{v}</td></tr>'
+    m = (lambda n: "" if blank else money(n))
+    if r["discount"]:
+        rows += [tot("小計（税抜）", m(r["subtotal"]), False), tot("出精値引き", m(-r["discount"]), False)]
+    rows += [tot("合計（税抜）", m(r["net"]), True), tot(f'消費税（{r["rate"]}％）', m(r["tax"]), False),
+             tot("御見積金額（税込）", m(r["total"]), True)]
+    out.append('<div class="split" data-cont="工事の内訳（つづき）"><h2>工事の内訳</h2>'
+               + table("st", [28.4, 401.7, 85.5], ["No.", "工事", "金額（税抜）"], rows) + "</div>")
+
+    if data.get("pending"):
+        rows = [f'<tr><td>{t(p["name"])}</td><td>{t(p["content"])}</td></tr>' for p in data["pending"]]
+        out.append('<div class="grp"><h2>金額が確定していない工事（上の金額には含まれておりません）</h2>'
+                   + table("st", [267.8, 247.8], ["工事", "内容"], rows) + "</div>")
+    if data.get("notes"):
+        out.append(f'<div class="box"><b>ご確認いただきたいこと</b>{bullets(data["notes"])}</div>')
+
+    # --- 明細 ---
+    rows = []
+    for i, s in enumerate(r["sections"], 1):
+        rows.append(f'<tr class="sec"><td colspan="4">{i}　{t(s["name"])}</td><td class="n">{money(s["subtotal"])}</td></tr>')
         for it in s["items"]:
-            y = ensure(y, ROW + 10)
-            y = draw_row(p, y, it["name"], it.get("qty", ""), it.get("unit", ""), it["amount"], it.get("note", ""))
+            name = t(it["name"])
+            if it.get("note"):
+                name += f'<small>（{t(it["note"])}）</small>'
+            if it.get("detail"):
+                name += f'<small class="d">{t(it["detail"])}</small>'
+            q = it.get("qty")
+            rows.append(f'<tr><td class="i">{name}</td><td class="c">{t(q)}</td><td class="c">{t(it.get("unit"))}</td>'
+                        f'<td class="n">{money(it["unit_price"])}</td><td class="n">{money(it["amount"])}</td></tr>')
+    label = "小計（税抜）" if r["discount"] else "合計（税抜）"
+    rows.append(f'<tr class="keep b"><td class="n" colspan="4">{label}</td><td class="n">{m(r["subtotal"])}</td></tr>')
+    if r["discount"]:
+        rows.append(f'<tr class="keep"><td class="n" colspan="4">出精値引き</td><td class="n">{m(-r["discount"])}</td></tr>')
+        rows.append(f'<tr class="keep b"><td class="n" colspan="4">合計（税抜）</td><td class="n">{m(r["net"])}</td></tr>')
+    out.append('<div class="split" data-newpage data-cont="明細（つづき・金額は税抜）"><h2>明細（金額は税抜）</h2>'
+               + table("dt", [307.5, 42.8, 31.5, 62.2, 71.6], ["工事内容・仕様", "数量", "単位", "単価", "金額"], rows) + "</div>")
 
-    # 合計欄
-    y = ensure(y, ROW * 5)
-    def total_row(y, label, val, big=False, fill=None):
-        h = 21 if big else ROW
-        p.rect(L, y - h, R - L, h, fill=fill)
-        p.text(COLS[3] - 6, y - (14 if big else 12), label, 10 if big else 8.5, bold=big, align="r")
-        p.text(COLS[4] - 6, y - (14 if big else 12), val, 10 if big else 8.5, bold=big, align="r")
-        p.line(COLS[3], y, COLS[3], y - h)
-        return y - h
-    y = total_row(y, "小計", yen(subtotal))
-    y = total_row(y, f'消費税（{COMPANY["tax_rate_percent"]}%）', yen(tax))
-    if discount or BLANK:
-        y = total_row(y, "端数値引き", "" if BLANK else f"－{yen(discount)}")
-    y = total_row(y, "合計（税込）", yen(total), big=True, fill=GRAY)
+    # --- 最後のページ（補足・行わない工事・条件） ---
+    tail = []
+    for x in data.get("extras", []):
+        h = f'<div class="x"><h2>{t(x["title"])}</h2>'
+        if x.get("text"):
+            h += f'<p>{t(x["text"])}</p>'
+        if x.get("table"):
+            tb = x["table"]
+            n = len(tb["head"])
+            w = tb.get("widths") or ([179.3, 251.2, 85.1] if n == 3 else [515.6 / n] * n)
+            num = (lambda v: isinstance(v, (int, float)))
+            rs = ["<tr>" + "".join(f'<td class="n">{money(v)}</td>' if num(v) else f"<td>{t(v)}</td>" for v in row) + "</tr>"
+                  for row in tb["rows"]]
+            if tb.get("total_label"):
+                s = sum(row[-1] for row in tb["rows"])
+                rs.append(f'<tr class="b"><td class="n" colspan="{n - 1}">{t(tb["total_label"])}</td><td class="n">{money(s)}</td></tr>')
+            h += table("st", w, tb["head"], rs)
+        if x.get("bullets"):
+            h += bullets(x["bullets"])
+        tail.append(h + "</div>")
+    cond = [f"{k}：{data[f]}" for k, f in (("工期", "period"), ("お支払い条件", "payment")) if data.get(f)]
+    if data.get("conditions"):
+        cond.append(data["conditions"])
+    if len(cond) == 1:
+        tail.append(f'<div class="box"><b>お見積りの条件</b>　{t(cond[0])}</div>')
+    elif cond:
+        tail.append(f'<div class="box"><b>お見積りの条件</b>{bullets(cond)}</div>')
+    if tail and data.get("extras"):
+        tail[0] = tail[0].replace("<div ", "<div data-newpage ", 1)
+    out += tail
 
-    # 注記
-    y -= 14
-    for n in data.get("notes", []):
-        ls = wrap("※ " + n, R - L - 8, 8)
-        for i, ln in enumerate(ls):
+    name = re.sub(r"\s", "", data["customer"])
+    label = data.get("footer") or (f'{name}{data.get("honorific", "様")}{"邸" if data.get("honorific", "様") == "様" else ""}' if name else "")
+    ft2 = f'{label}　御見積書（{re.sub("（.）$", "", data["date"])}）'
+    css = CSS.replace("FB,", "FB," if fallback_font else "")
+    if fallback_font:
+        css = f'@font-face{{font-family:FB;src:url("{fallback_font}")}}' + css
+    return (f'<!DOCTYPE html>\n<html lang="ja"><head><meta charset="utf-8"><title>{t(data.get("file_title") or "御見積書_" + name + "様")}</title>'
+            f'<style>{css}</style></head><body data-ft1="{t("　".join(company["license_lines"]))}" data-ft2="{t(ft2)}">'
+            f'<div id="bar">準備中です…</div><div id="out"></div><div id="src">{"".join(out)}</div><script>{JS}</script></body></html>')
+
+
+# ---------- PDF（Edge / Chrome の印刷機能） ----------
+
+def find_browser():
+    c = []
+    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+        if base:
+            c += [Path(base) / "Microsoft/Edge/Application/msedge.exe", Path(base) / "Google/Chrome/Application/chrome.exe"]
+    c += [Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+          Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"), Path("/opt/pw-browsers/chromium")]
+    for p in c:
+        if p.exists():
+            return str(p)
+    return next((w for w in map(shutil.which, ("msedge", "google-chrome", "chromium", "chromium-browser")) if w), None)
+
+
+def to_pdf(html, pdf):
+    """HTMLをPDFにする。成功したら True。"""
+    br = find_browser()
+    if not br:
+        return False
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        src, tmp = Path(d) / "m.html", Path(d) / "m.pdf"
+        src.write_text(html, encoding="utf-8")
+        cmd = [br, "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={Path(d) / 'prof'}",
+               "--no-pdf-header-footer", "--virtual-time-budget=15000", f"--print-to-pdf={tmp}", src.as_uri()]
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            cmd.insert(1, "--no-sandbox")
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+        except (OSError, subprocess.TimeoutExpired):
             pass
-            p.text(L + (0 if i == 0 else 8), y, ln, 8)
-            y -= 11
-    c.showPage()
-    c.save()
-    return total
+        for _ in range(20):
+            if tmp.exists() and tmp.stat().st_size and tmp.read_bytes().rstrip().endswith(b"%%EOF"):
+                shutil.copyfile(tmp, pdf)
+                return True
+            time.sleep(0.5)
+    return False
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit("usage: make_estimate.py input.json output.pdf")
+    sys.stdout.reconfigure(errors="replace")      # Windowsの画面で出せない文字があっても止めない
+    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    company = json.loads((ASSETS / "company.json").read_text(encoding="utf-8"))
+    pdf = Path(sys.argv[2]).resolve()
+    r = compute(data, company)
+
+    html = pdf.with_suffix(".html")
+    html.write_text(render(data, company, r), encoding="utf-8")
+    print(f"HTML : {html}")
+
+    fb = ASSETS / "ipag.ttf"
+    check = pdf.with_name(pdf.stem + "_確認用.pdf")
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d) / "o.pdf"
+        if to_pdf(render(data, company, r, fb.as_uri() if fb.exists() else None), tmp):
+            raw = tmp.read_bytes()
+            yu = b"YuGothic-Regular" in raw and b"YuGothic-Bold" in raw
+            dst = pdf if yu else check
+            shutil.copyfile(tmp, dst)
+            print(f"PDF  : {dst}  全{len(re.findall(rb'/Type */Page[^s]', raw))}ページ")
+            print("PDFのフォント: 游ゴシック" if yu else
+                  "PDFのフォント: 游ゴシックではありません（確認用）。お客様用は、HTMLをWindowsのEdgeで開いて Ctrl+P でPDFにする")
+        else:
+            print("PDFは作れませんでした（Edge/Chromeが見つからない等）。HTMLをEdgeで開いて Ctrl+P でPDFにする")
+
+    try:
+        from excel import build_xlsx
+        xlsx = pdf.with_suffix(".xlsx")
+        build_xlsx(data, company, r, xlsx)
+        print(f"Excel: {xlsx}")
+    except ImportError:
+        print("Excelは作れませんでした（pip install openpyxl が必要）")
+    if not r["blank"]:
+        print(f'税抜 {r["net"]:,} ／ 消費税 {r["tax"]:,} ／ 税込 {r["total"]:,} 円')
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("usage: make_estimate.py input.json output.pdf")
-    d = json.load(open(sys.argv[1], encoding="utf-8"))
-    BLANK = bool(d.get("blank"))
-    t = build(d, sys.argv[2])
-    from excel import build_xlsx
-    xlsx = os.path.splitext(sys.argv[2])[0] + ".xlsx"
-    build_xlsx(d, COMPANY, compute(d)[0], xlsx, blank=BLANK)
-    print(f"OK: {sys.argv[2]} / {xlsx}  合計(税込) ¥{t:,}")
+    main()

@@ -1,152 +1,227 @@
-"""御見積書のExcel版 (PDFと同じ内容・同じ並び)。金額欄は数式なのでExcel上で修正すると合計も自動で変わる。"""
+"""御見積書のExcel版（PDFと同じ並び）。「御見積書」と「明細」の2シート。
+明細の数量・単価を直すと、1枚目の内訳・消費税・合計まで自動で変わる。"""
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 
 FONT = "游ゴシック"
-GRAY = PatternFill("solid", fgColor="E6E6E6")
-LIGHT = PatternFill("solid", fgColor="F2F2F2")
-THIN = Side(style="thin", color="000000")
+GRAY = PatternFill("solid", fgColor="E8E8E8")
+LIGHT = PatternFill("solid", fgColor="F0F0F0")
+THIN, MED = Side(style="thin"), Side(style="medium")
 BOX = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
-YEN = '#,##0;"－"#,##0;""'
+YEN = '#,##0;"－"#,##0;0'
+YEN_BLANK = '#,##0;"－"#,##0;""'
 
 
-def f(size=9, bold=False):
-    return Font(name=FONT, size=size, bold=bold)
+def plain(s):
+    return str(s or "").replace("**", "")
 
 
-def put(ws, ref, value, size=9, bold=False, align="left", fill=None, wrap=False, fmt=None):
-    c = ws[ref]
-    c.value = value
-    c.font = f(size, bold)
-    c.alignment = Alignment(horizontal=align, vertical="center", wrap_text=wrap)
-    if fill:
-        c.fill = fill
+def units(s):
+    """全角＝2、半角＝1 で数えた長さ"""
+    return sum(2 if ord(c) > 0x7f else 1 for c in s)
+
+
+def put(ws, r, c1, c2, value, size=10.5, bold=False, align="left", fill=None, fmt=None, border=True, indent=0, width=None):
+    """c1〜c2列を結合して書く。width（半角の文字数）を渡すと折り返しの行数に合わせて行の高さを決める。"""
+    if c2 > c1:
+        ws.merge_cells(start_row=r, start_column=c1, end_row=r, end_column=c2)
+    for c in range(c1, c2 + 1):
+        x = ws.cell(r, c)
+        if border:
+            x.border = BOX
+        if fill:
+            x.fill = fill
+    x = ws.cell(r, c1)
+    x.value = value
+    if isinstance(value, str) and not fmt:
+        x.data_type = "s"           # 「=」で始まる文字も数式にしない
+    x.font = Font(name=FONT, size=size, bold=bold)
+    x.alignment = Alignment(horizontal=align, vertical="center", wrap_text=align == "left", indent=indent)
     if fmt:
-        c.number_format = fmt
-    return c
+        x.number_format = fmt
+    if width:
+        n = sum(max(1, -(-units(l) // width)) for l in str(value).split("\n"))
+        ws.row_dimensions[r].height = max(ws.row_dimensions[r].height or 0, 5 + 16 * n * size / 10.5)
+    return x
 
 
-def box(ws, rng, fill=None):
-    for row in ws[rng]:
-        for c in row:
-            c.border = BOX
-            if fill:
-                c.fill = fill
-
-
-def build_xlsx(data, company, sections, out, blank=False):
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "御見積書"
-    for col, w in zip("ABCDEF", [12, 30, 7, 7, 13, 26]):
-        ws.column_dimensions[col].width = w
-
-    ws.merge_cells("A1:F1")
-    put(ws, "A1", data.get("title", "御 見 積 書"), 16, True, "center")
-    for c in ws[1]:
-        c.border = Border(bottom=Side(style="medium"))
-    ws.row_dimensions[1].height = 30
-
-    ws.merge_cells("A3:C3")
-    put(ws, "A3", f'{data["customer"]} {data.get("honorific", "様")}', 12)
-    for c in ws["A3:C3"][0]:
-        c.border = Border(bottom=THIN)
-    put(ws, "F3", data["date"], 9, align="right")
-    ws.merge_cells("A4:F4")
-    put(ws, "A4", data.get("intro", company["default_intro"]))
-
-    # 工事情報 (左) と会社情報 (右)
-    info = [("工事名称", data["project"]), ("工事場所", data["place"]), ("工期", data["period"]),
-            ("お支払い条件", data["payment"]), ("有効期限", data.get("valid", company["default_valid"]))]
-    for i, (k, v) in enumerate(info):
-        r = 8 + i
-        ws.merge_cells(f"B{r}:D{r}")
-        put(ws, f"A{r}", k, 9, True, fill=GRAY)
-        put(ws, f"B{r}", v, 9, wrap=True)
-        box(ws, f"A{r}:D{r}")
-        ws.row_dimensions[r].height = 30 if len(v) > 24 else 18
-    lines = [(company["name"], 11, True), (f'{company["rep_title"]}　{company["rep_name"]}', 9, False)]
-    lines += [(t, 8, False) for t in company["address_lines"] + company["license_lines"]]
-    lines += [(f'担当：{data.get("staff", company["default_staff"])}', 9, False)]
-    for i, (t, size, bold) in enumerate(lines):
-        r = 7 + i
-        ws.merge_cells(f"E{r}:F{r}")
-        put(ws, f"E{r}", t, size, bold)
-
-    # 明細
-    r = 7 + len(lines) + 2
-    head = r
-    ws.merge_cells(f"A{r}:B{r}")
-    for col, label in zip("ACDEF", ["名称・内訳", "数量", "単位", "金額（税抜）", "備考"]):
-        put(ws, f"{col}{r}", label, 9, True, "center", GRAY)
-    box(ws, f"A{r}:F{r}", GRAY)
-    sec_cells = []
-    for s in sections:
-        r += 1
-        sr = r
-        ws.merge_cells(f"A{r}:B{r}")
-        put(ws, f"A{r}", s["name"], 9, True, fill=LIGHT)
-        box(ws, f"A{r}:F{r}", LIGHT)
-        for it in s["items"]:
-            r += 1
-            ws.merge_cells(f"A{r}:B{r}")
-            put(ws, f"A{r}", it["name"], 9)
-            ws[f"A{r}"].alignment = Alignment(indent=1, vertical="center", wrap_text=True)
-            put(ws, f"C{r}", it.get("qty", ""), 9, align="center")
-            put(ws, f"D{r}", it.get("unit", ""), 9, align="center")
-            put(ws, f"E{r}", None if blank else it["amount"], 9, align="right", fmt=YEN)
-            put(ws, f"F{r}", it.get("note", ""), 8, wrap=True)
-            ws[f"F{r}"].alignment = Alignment(indent=1, vertical="center", wrap_text=True)
-            box(ws, f"A{r}:F{r}")
-            if len(it.get("note", "")) > 16 or len(it["name"]) > 22:
-                ws.row_dimensions[r].height = 26
-        put(ws, f"E{sr}", f"=SUM(E{sr + 1}:E{r})", 9, True, "right", LIGHT, fmt=YEN)
-        sec_cells.append(f"E{sr}")
-
-    # 合計 (数式: 消費税は切り捨て、税込合計を round_unit 円単位に切り捨てて端数値引き)
-    rate = company["tax_rate_percent"]
-    unit = data.get("round_unit", company["round_unit"])
-    rows = [("小計", "=" + "+".join(sec_cells) if sec_cells else 0, False),
-            (f"消費税（{rate}%）", None, False), ("端数値引き", None, False), ("合計（税込）", None, True)]
-    sub_r = r + 1
-    formulas = {
-        sub_r: rows[0][1],
-        sub_r + 1: f"=ROUNDDOWN(E{sub_r}*{rate}/100,0)",
-        sub_r + 2: f"=MOD(E{sub_r}+E{sub_r + 1},{unit})" if unit else 0,
-        sub_r + 3: f"=E{sub_r}+E{sub_r + 1}-E{sub_r + 2}",
-    }
-    for i, (label, _, big) in enumerate(rows):
-        r = sub_r + i
-        ws.merge_cells(f"A{r}:D{r}")
-        put(ws, f"A{r}", label, 11 if big else 9, True, "right", GRAY if big else None)
-        fmt = '"－"#,##0;"－"#,##0;""' if i == 2 else YEN
-        put(ws, f"E{r}", formulas[r], 11 if big else 9, True, "right", GRAY if big else None, fmt=fmt)
-        box(ws, f"A{r}:F{r}", GRAY if big else None)
-        if big:
-            ws.row_dimensions[r].height = 22
-    total_ref = f"E{r}"
-
-    # 御見積金額 (合計と連動)
-    ws.merge_cells("B6:C6")
-    put(ws, "A6", "御見積金額", 9, True, "center", GRAY)
-    put(ws, "B6", f"={total_ref}", 16, True, fmt='"￥"#,##0"－";;"￥"')
-    put(ws, "D6", "（消費税込）", 8)
-    box(ws, "A6:D6")
-    ws.row_dimensions[6].height = 30
-
-    # 注記
-    r += 2
-    for n in data.get("notes", []):
-        ws.merge_cells(f"A{r}:F{r}")
-        put(ws, f"A{r}", "※ " + n, 9, wrap=True)
-        ws.row_dimensions[r].height = 26 if len(n) > 45 else 16
-        r += 1
-
+def setup(ws, widths, title_rows=None):
+    for i, w in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
-    ws.page_setup.orientation = "portrait"
-    ws.page_setup.fitToWidth = 1
-    ws.page_setup.fitToHeight = 0
+    ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.print_options.horizontalCentered = True
     ws.sheet_view.showGridLines = False
+    m = ws.page_margins
+    m.left = m.right = 0.55
+    m.top, m.bottom, m.header, m.footer = 0.45, 0.7, 0.3, 0.35
+    if title_rows:
+        ws.print_title_rows = title_rows
+
+
+def build_xlsx(data, company, r, out):
+    blank = r["blank"]
+    fmt = YEN_BLANK if blank else YEN
+    wb = Workbook()
+    ws, wd = wb.active, wb.create_sheet("明細")
+    ws.title = "御見積書"
+    setup(ws, [6, 38, 24, 12, 16])
+    setup(wd, [62, 9, 7, 13, 15], "2:2")
+
+    # --- 明細シート ---
+    put(wd, 1, 1, 5, "明細（金額は税抜）", 12, True, border=False)
+    for c, h in enumerate(["工事内容・仕様", "数量", "単位", "単価", "金額"], 1):
+        put(wd, 2, c, c, h, bold=True, align="center", fill=GRAY)
+    n, sec_ref = 2, []
+    for i, s in enumerate(r["sections"], 1):
+        n += 1
+        head = n
+        put(wd, n, 1, 4, f'{i}　{plain(s["name"])}', bold=True, fill=LIGHT, width=88)
+        for it in s["items"]:
+            n += 1
+            name = plain(it["name"]) + (f'（{plain(it["note"])}）' if it.get("note") else "")
+            if it.get("detail"):
+                name += "\n" + plain(it["detail"])
+            put(wd, n, 1, 1, name, indent=1, width=56)
+            put(wd, n, 2, 2, it.get("qty"), align="center")
+            put(wd, n, 3, 3, plain(it.get("unit")), align="center")
+            put(wd, n, 4, 4, it["unit_price"], align="right", fmt=fmt)
+            if blank:
+                v = f'=IF(OR(B{n}="",D{n}=""),0,ROUND(B{n}*D{n},0))'
+            else:
+                v = it["amount"] if it["unit_price"] is None or it.get("qty") in (None, "") else f"=ROUND(B{n}*D{n},0)"
+            put(wd, n, 5, 5, v, align="right", fmt=fmt)
+        put(wd, head, 5, 5, f"=SUM(E{head + 1}:E{n})" if n > head else 0, bold=True, align="right", fill=LIGHT, fmt=fmt)
+        sec_ref.append(f"明細!E{head}")
+    n += 1
+    put(wd, n, 1, 4, "合計（税抜）" if not r["discount"] else "小計（税抜）", bold=True, align="right")
+    put(wd, n, 5, 5, "=" + "+".join(x.split("!")[1] for x in sec_ref), bold=True, align="right", fmt=fmt)
+
+    # --- 1枚目 ---
+    left = [("発行日", data["date"]), ("工事名称", data.get("project", "")), ("工事場所", data.get("place", "")),
+            ("有効期限", data.get("valid", company["default_valid"]))]
+    right = [company["name"], f'{company["rep_title"]}　{company["rep_name"]}'] + company["header_lines"]
+    for i in range(max(len(left), len(right))):
+        if i < len(left):
+            k, v = left[i]
+            put(ws, i + 1, 1, 2, f'{k}{"　" if k == "発行日" else ""}　{v}', 9.5, border=False, width=50)
+        if i < len(right):
+            put(ws, i + 1, 3, 5, right[i], 11 if i == 0 else 9.5, i == 0, "right", border=False)
+    n = max(len(left), len(right))
+    for c in range(1, 6):
+        ws.cell(n, c).border = Border(bottom=MED)
+    n += 1
+    put(ws, n, 1, 5, data.get("title", "御 見 積 書"), 18, True, "center", border=False)
+    ws.row_dimensions[n].height = 42
+    n += 1
+    put(ws, n, 1, 2, f'{data["customer"]}　{data.get("honorific", "様")}', 15, True, border=False)
+    ws.row_dimensions[n].height = 26
+    for c in (1, 2):
+        ws.cell(n, c).border = Border(bottom=THIN)
+    n += 1
+    put(ws, n, 1, 5, plain(data.get("intro", company["default_intro"])), 11, border=False, width=88)
+    n += 1
+    amt = n
+    put(ws, n, 1, 2, "御見積金額（税込）", 12, True, border=False, indent=1)
+    ws.row_dimensions[n].height = 48
+    pn = data.get("price_note", [])
+    for x in ([pn] if isinstance(pn, str) else pn):
+        n += 1
+        put(ws, n, 1, 5, "※" + plain(x), 9.5, border=False, width=96)
+    n += 2
+    put(ws, n, 1, 5, "工事の内訳", 12, True, border=False)
+    n += 1
+    put(ws, n, 1, 1, "No.", bold=True, align="center", fill=GRAY)
+    put(ws, n, 2, 4, "工事", bold=True, align="center", fill=GRAY)
+    put(ws, n, 5, 5, "金額（税抜）", bold=True, align="center", fill=GRAY)
+    first = n + 1
+    for i, s in enumerate(r["sections"], 1):
+        n += 1
+        put(ws, n, 1, 1, i, align="center")
+        put(ws, n, 2, 4, plain(s.get("summary") or s["name"]), width=68)
+        put(ws, n, 5, 5, "=" + sec_ref[i - 1], align="right", fmt=fmt)
+    last = n
+
+    def tot(label, f, bold):
+        nonlocal n
+        n += 1
+        put(ws, n, 1, 4, label, bold=bold, align="right")
+        put(ws, n, 5, 5, f, bold=bold, align="right", fmt=fmt)
+        return n
+    if r["discount"]:
+        a = tot("小計（税抜）", f"=SUM(E{first}:E{last})", False)
+        b = tot("出精値引き", -r["discount"], False)
+        net = tot("合計（税抜）", f"=E{a}+E{b}", True)
+    else:
+        net = tot("合計（税抜）", f"=SUM(E{first}:E{last})", True)
+    tax = tot(f'消費税（{r["rate"]}％）', f'=ROUNDDOWN(E{net}*{r["rate"]}/100,0)', False)
+    total = tot("御見積金額（税込）", f"=E{net}+E{tax}", True)
+
+    x = put(ws, amt, 3, 3, f"=E{total}", 20, True, fmt='"¥"#,##0;"¥－"#,##0;"¥"' if blank else '"¥"#,##0', border=False)
+    x.alignment = Alignment(horizontal="left", vertical="center")
+    x = put(ws, amt, 4, 5, f'="税抜 "&TEXT(E{net},"#,##0")&"円"&CHAR(10)&"消費税 "&TEXT(E{tax},"#,##0")&"円"', 10, fmt="General", border=False)
+    for c in range(1, 6):
+        ws.cell(amt, c).border = Border(top=MED, bottom=MED, left=MED if c == 1 else None, right=MED if c == 5 else None)
+
+    def heading(s):
+        nonlocal n
+        n += 2
+        put(ws, n, 1, 5, s, 12, True, border=False)
+
+    def lines(xs, mark="・"):
+        nonlocal n
+        for s in xs:
+            n += 1
+            put(ws, n, 1, 5, mark + plain(s), border=False, width=88)
+    if data.get("pending"):
+        heading("金額が確定していない工事（上の金額には含まれておりません）")
+        n += 1
+        put(ws, n, 1, 2, "工事", bold=True, align="center", fill=GRAY)
+        put(ws, n, 3, 5, "内容", bold=True, align="center", fill=GRAY)
+        for p in data["pending"]:
+            n += 1
+            put(ws, n, 1, 2, plain(p["name"]), width=42)
+            put(ws, n, 3, 5, plain(p["content"]), width=48)
+    if data.get("notes"):
+        heading("ご確認いただきたいこと")
+        lines(data["notes"])
+    for e in data.get("extras", []):
+        heading(plain(e["title"]))
+        if e.get("text"):
+            lines([e["text"]], "")
+        if e.get("table"):
+            tb = e["table"]
+            k = len(tb["head"])
+            span = {2: [(1, 3), (4, 5)], 3: [(1, 2), (3, 4), (5, 5)]}.get(k)
+            if span:
+                n += 1
+                for (a, b), h in zip(span, tb["head"]):
+                    put(ws, n, a, b, h, bold=True, align="center", fill=GRAY)
+                top = n + 1
+                for row in tb["rows"]:
+                    n += 1
+                    for (a, b), v in zip(span, row):
+                        num = isinstance(v, (int, float))
+                        w = sum([6, 38, 24, 12, 16][a - 1:b]) - 4
+                        put(ws, n, a, b, v if num else plain(v), align="right" if num else "left", fmt=YEN if num else None, width=None if num else w)
+                if tb.get("total_label"):
+                    n += 1
+                    put(ws, n, 1, span[-1][0] - 1, tb["total_label"], bold=True, align="right")
+                    put(ws, n, span[-1][0], 5, f"=SUM({get_column_letter(span[-1][0])}{top}:{get_column_letter(span[-1][0])}{n - 1})", bold=True, align="right", fmt=YEN)
+            else:
+                lines([" ／ ".join(str(v) for v in row) for row in [tb["head"]] + tb["rows"]])
+        if e.get("bullets"):
+            lines(e["bullets"])
+    cond = [f"{k}：{data[f]}" for k, f in (("工期", "period"), ("お支払い条件", "payment")) if data.get(f)]
+    if data.get("conditions"):
+        cond.append(data["conditions"])
+    if cond:
+        heading("お見積りの条件")
+        lines(cond)
+    ws.oddFooter.left.text = "　".join(company["license_lines"])
+    ws.oddFooter.right.text = "&P／&N"
+    wd.oddFooter.right.text = "&P／&N"
+    ws.oddFooter.left.size = 8
     wb.save(out)
